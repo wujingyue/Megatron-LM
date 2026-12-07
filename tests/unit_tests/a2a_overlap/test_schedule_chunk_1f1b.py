@@ -668,8 +668,8 @@ class TestA2AOverlap:
             on_plans_built=time_paired_forward,
             late_pp_recv_streams=streams,
             late_pp_recv_events=recv_done,
-            # ~50 ms at typical clocks: much longer than one small layer's forward.
-            late_pp_recv_sleep_cycles=100_000_000,
+            # Leave time for the host to enqueue the paired forward on a busy runner.
+            late_pp_recv_sleep_cycles=500_000_000,
             post_process=False,
         )
         torch.cuda.synchronize()
