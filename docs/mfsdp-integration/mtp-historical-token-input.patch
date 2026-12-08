@@ -1,0 +1,15 @@
+diff --git a/megatron/core/models/hybrid/hybrid_model.py b/megatron/core/models/hybrid/hybrid_model.py
+index de035ca3c..1ecccbb81 100644
+--- a/megatron/core/models/hybrid/hybrid_model.py
++++ b/megatron/core/models/hybrid/hybrid_model.py
+@@ -925,7 +925,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
+         if in_inference_mode:
+             assert runtime_gather_output, "Inference must always gather TP logits"
+ 
+-        mtp_decoder_input = decoder_input
++        # Nemotron reproduction compatibility: historical MTP looked up token IDs.
++        # Main decoder_input keeps its composed multimodal embeddings.
++        mtp_decoder_input = None
+ 
+         if decoder_input is None and self.pre_process:
+             decoder_input = _embed_tokens(self, input_ids, position_ids)
