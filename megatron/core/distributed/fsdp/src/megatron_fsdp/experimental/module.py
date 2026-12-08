@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import cast
 from weakref import ref
 
@@ -195,24 +196,30 @@ class FsdpModule:
         module = cast(nn.Module, self)
         module_ref = ref(self)
 
-        def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
+        def post_accumulate_grad_hook_per_parameter(parameter: nn.Parameter, index: int) -> None:
             module = module_ref()
             if module is None:
                 return
+            group = get_containing_parameter_group(parameter)
+            assert group is not None
+            if group.partial_grad is not None and not group.fuse_wgrad_accumulation:
+                producer = module.context.current_stream()
+                producer.wait_event(module._partial_grad_preallocated)
+                group.copy_gradient_to_partial_buffer(index)
+                module.context.inner_reduction_stream.wait_stream(producer)
             if module._trainable_parameter_countdown.decrement():
                 post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
-            for fsdp_parameter in group.fsdp_parameters:
+            for index, fsdp_parameter in enumerate(group.fsdp_parameters):
                 parameter = fsdp_parameter.unsharded
+                parameter_hook = partial(post_accumulate_grad_hook_per_parameter, index=index)
                 # ``skip_backward_post_hook`` is TE's delayed-wgrad contract: these
                 # gradients are materialized by ``backward_dw()``, not autograd.
                 if not getattr(parameter, "skip_backward_post_hook", False):
-                    parameter.register_post_accumulate_grad_hook(
-                        post_accumulate_grad_hook_per_parameter
-                    )
+                    parameter.register_post_accumulate_grad_hook(parameter_hook)
                     continue
                 if len(fsdp_parameter.fqns) > 1:
                     raise ValueError(
@@ -222,7 +229,7 @@ class FsdpModule:
                     )
                 parameter_module, _ = get_parameter_owner(module, fsdp_parameter.fqns[0])
                 parameter_module.register_wgrad_accumulation_and_reduce_hooks(
-                    lambda parameter=parameter: post_accumulate_grad_hook_per_parameter(parameter)
+                    partial(parameter_hook, parameter)
                 )
 
     def _trainable_fsdp_parameters(self) -> Iterator[FsdpParameter]:
@@ -477,7 +484,19 @@ class FsdpModule:
         # parent, whose reductions have not run yet.
         self._preallocate_partial_gradients()
         self._bind_partial_gradients()
-        # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
+        # Ordinary autograd gradients can be copied and released individually. Allocate their
+        # destination at this module's backward entry; keep fused-buffer prefetching unchanged.
+        for group in self._parameter_groups:
+            if (
+                group.requires_grad
+                and group.requires_inner_reduction
+                and not group.fuse_wgrad_accumulation
+                and group.partial_grad is None
+            ):
+                with torch.cuda.stream(context.inner_reduction_stream):
+                    group.allocate_partial_gradients()
+                    context.inner_reduction_stream.record_event(self._partial_grad_preallocated)
+        # With no reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so
         # that they are freed right after their own. unshard() advanced the order to that module.
@@ -545,18 +564,20 @@ class FsdpModule:
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
         """Pack on compute and enqueue reduction on the inner reduction stream.
 
-        Fused groups prepare the buffer before backward; unfused groups allocate it here to
-        avoid extending its lifetime through backward compute. On return, the inner stream
-        contains the queued reduction and accumulation into main_grad.
+        Automatic unfused groups have already packed each parameter in its accumulation hook.
+        Fused groups and manual schedules retain module-end packing. On return, the inner
+        stream contains the queued reduction and accumulation into main_grad.
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
+        already_packed = group.partial_grad is not None and not group.fuse_wgrad_accumulation
         if group.partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_gradients()
             current_stream.wait_stream(inner_reduction_stream)
-        group.copy_partial_gradients()
-        inner_reduction_stream.wait_stream(current_stream)
+        if not already_packed:
+            group.copy_partial_gradients()
+            inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients()
 

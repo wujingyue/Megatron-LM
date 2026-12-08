@@ -704,12 +704,17 @@ class FsdpParameterGroup:
                     parameter.main_grad.add_(parameter.grad)
                 del parameter.main_grad
             else:
-                if parameter.grad is None:
-                    raise RuntimeError(
-                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
-                    )
-                partial_grad.get_tensor_view(index).copy_(parameter.grad)
+                self.copy_gradient_to_partial_buffer(index)
             parameter.grad = None
+
+    def copy_gradient_to_partial_buffer(self, index: int) -> None:
+        """Pack and release one complete autograd gradient on the caller's stream."""
+        assert self.partial_grad is not None
+        parameter = self.fsdp_parameters[index]
+        if parameter.unsharded.grad is None:
+            raise RuntimeError(f"Missing gradient for FSDP parameter {parameter.fqns!r}.")
+        self.partial_grad.get_tensor_view(index).copy_(parameter.unsharded.grad)
+        parameter.unsharded.grad = None
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
