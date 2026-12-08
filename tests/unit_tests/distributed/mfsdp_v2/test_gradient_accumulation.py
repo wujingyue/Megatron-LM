@@ -15,7 +15,7 @@ import torch.distributed as dist
 import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 from transformer_engine.common.recipe import MXFP8BlockScaling
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -402,7 +402,7 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
         context.finish_grad_sync()
         expected = expected + x.float() * scale
 
-    actual = model.weight.grad.to_local().reshape(8, 4096)
+    actual = model.weight.grad.reshape(8, 4096)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -430,10 +430,10 @@ def _forward_backward(model, inputs, node, *, sharded: bool) -> torch.Tensor:
     return loss.detach()
 
 
-def _full_tensor(tensor: DTensor) -> torch.Tensor:
-    # DTensor.full_tensor() assumes the standard Shard(0) sizes.
-    local = tensor.to_local().detach()
-    group = tensor.device_mesh.get_group()
+def _full_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    # These tests shard across WORLD; packed parameters can have unequal local row counts.
+    local = tensor.detach()
+    group = dist.group.WORLD
     local_rows = local.new_tensor([local.shape[0]], dtype=torch.int64)
     rows_per_rank = local.new_empty((group.size(),), dtype=torch.int64)
     dist.all_gather_into_tensor(rows_per_rank, local_rows, group=group)
@@ -525,5 +525,5 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x.fill_(99840)).sum().backward()
     model(x.fill_(64)).sum().backward()
-    actual = model.weight.grad.to_local()
+    actual = model.weight.grad
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)

@@ -20,6 +20,8 @@ parameters tagged by hand. It does not verify that a real model tags its paramet
 correctly; that needs a check against the model's own parameter count at runtime.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -33,6 +35,62 @@ from tests.unit_tests.test_utilities import Utils
 ROWS_PER_WEIGHT = 8
 COLUMNS_PER_WEIGHT = 4
 GRADIENT_SEED = 20260904
+
+
+@pytest.mark.parametrize("shard", [False, True], ids=["replicated", "sharded"])
+def test_mfsdp_local_parameter_norm_and_checkpoint_views_agree(monkeypatch, shard):
+    """Norms describe the full weight while checkpoint wrapping leaves local state intact."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+        FsdpContext,
+        Placements,
+        fully_shard,
+        fully_shard_context,
+    )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import (
+        named_checkpoint_parameters,
+    )
+    from megatron.training.utils import common_utils
+
+    Utils.initialize_distributed()
+    torch.distributed._symmetric_memory.set_backend("NCCL")
+    world_size = torch.distributed.get_world_size()
+    device = torch.device("cuda", torch.cuda.current_device())
+    mesh = init_device_mesh("cuda", (world_size,))
+    model = torch.nn.Linear(2, 2 * world_size, bias=False, device=device)
+    with torch.no_grad():
+        model.weight.fill_(1)
+    placement = Shard(0) if shard else Replicate()
+    context = FsdpContext(device=device)
+    with fully_shard_context(context):
+        fully_shard(model, mesh, Placements([0], [placement], [placement], [placement]))
+    runtime_parameter = model.weight
+    assert not isinstance(runtime_parameter, DTensor)
+    wrapper = SimpleNamespace(
+        named_parameters=model.named_parameters, stop_communication=context.finish_grad_sync
+    )
+    monkeypatch.setattr(
+        common_utils,
+        "get_run_config",
+        lambda: SimpleNamespace(ddp=SimpleNamespace(use_megatron_fsdp=True)),
+    )
+
+    expected_squared_norm = torch.tensor(float(4 * world_size), device=device)
+    assert common_utils.calc_params_l2_norm(wrapper) == expected_squared_norm.sqrt().item()
+    actual = common_utils.calc_params_l2_norm(wrapper, return_squared_tensor=True)
+    assert actual.item() == expected_squared_norm.item()
+    [(name, checkpoint_parameter)] = named_checkpoint_parameters(model)
+    assert name == "weight" and isinstance(checkpoint_parameter, DTensor)
+    torch.testing.assert_close(
+        checkpoint_parameter.full_tensor(),
+        torch.ones(2 * world_size, 2, device=device),
+        rtol=0,
+        atol=0,
+    )
+    assert model.weight is runtime_parameter
+    assert not isinstance(model.weight, DTensor)
 
 
 class _ParametersOnlyOptimizer(MegatronOptimizer):
