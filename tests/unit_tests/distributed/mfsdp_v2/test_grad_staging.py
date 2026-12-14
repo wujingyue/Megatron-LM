@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import DTensor, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
@@ -57,7 +57,9 @@ class SharedModel(nn.Module):
 def _gather_shards(tensor):
     """Reconstruct each public parameter/gradient, including unequal packed shards."""
     shards = [None] * dist.get_world_size()
-    dist.all_gather_object(shards, tensor.to_local().detach().cpu())
+    # With local optimizer tensors (#7322), parameters and gradients are ordinary local shards.
+    local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+    dist.all_gather_object(shards, local.detach().cpu())
     return torch.cat(shards, dim=0)
 
 
